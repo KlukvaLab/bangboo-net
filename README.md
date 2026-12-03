@@ -1,144 +1,139 @@
-# Bangboo Net
+# Bangboo N.E.T.
 
-Прокладка для использования сетевого стека **Firefox** (NSS + neqo):
-Rust-библиотека с C ABI — TLS, HTTP/1.1, HTTP/3 и WebSocket-клиент для
-приложений на C и Kotlin (Android + Desktop).
+**Bangboo N.E.T.** — обёртка сетевого стека Firefox для использования из других
+языков через [UniFFI](https://mozilla.github.io/uniffi-rs/):
+
+- **neqo** (Mozilla) — QUIC + HTTP/3 клиент (`neqo-http3` 0.37);
+- **NSS** (Mozilla) — TLS 1.3, верификация сертификатов (крейт `nss` / nss-rs).
+
+Имена: крейт — `bangboo-net`, динамическая библиотека — `libbangboo_net.so`,
+Kotlin-пакет — `uniffi.bangboo_net`.
+
+API — блокирующий, в стиле `curl`: один вызов `fetch()` = новое QUIC-соединение,
+TLS-рукопожатие, HTTP/3-запрос, полный ответ, аккуратное закрытие.
+
+```rust
+let client = H3Client::new(None)?;
+let resp = client.fetch("GET".into(), "https://quic.nginx.org/".into(), vec![], vec![])?;
+println!("{} ({} bytes)", resp.status, resp.body.len());
+```
+
+Репозиторий: <https://github.com/KlukvaLab/bangboo-net>
 
 > [!WARNING]
 > Репозиторий не имеет отношения к Hoyoverse, Zenless Zone Zero, а также не предназначен для связи Ваших кроликов
-## Что это
 
-Библиотека построена на тех же компонентах, что и браузер Firefox —
-NSS и neqo, — и даёт три транспортных пути:
+## API (UniFFI proc-macro)
 
-| Путь | Стек | Конфигурация TLS |
-|---|---|---|
-| **HTTPS over TLS** | NSS (тот же, что в Firefox) | задаётся `profile.rs` по исходникам Gecko |
-| **HTTPS over QUIC (HTTP/3)** | neqo 0.34.0 — QUIC-стек Firefox | применяется самой neqo |
-| **WSS (WebSocket over TLS)** | NSS + RFC 6455-фрейминг | TLS — как выше; фрейминг как WebSocketChannel |
+| Тип | Вид | Описание |
+| --- | --- | --- |
+| `H3Client` | Object | `new(config?)`, `fetch(method, url, headers, body)`, `version()` |
+| `HttpResponse` | Record | `{ status: u16, headers: [HttpHeader], body: [u8], quic_version: u32 }` |
+| `HttpHeader` | Record | `{ name: String, value: [u8] }` |
+| `ClientConfig` | Record | `{ verification, connect_timeout_ms, request_timeout_ms, max_response_bytes }` |
+| `CertificateVerification` | Enum | `System` / `AcceptAll` |
+| `H3Error` | Error | `InvalidUrl`, `Dns`, `Tls{code,reason}`, `Connect`, `ConnectionClosed`, `Protocol{code,reason}`, `TooLarge{size,max}`, `Timeout`, `Io`, `Internal` |
 
-Все соединения **принудительно проверяются**: цепочка сертификатов
-сервера (построение пути, подписи, сроки, SAN, EKU) обязана пройти
-проверку — небезопасный режим отсутствует в API.
+## Верификация сертификатов (NSS)
 
-## Состав стека
+neqo сам не проверяет сертификаты (в Firefox это делает PSM). Этот крейт
+реализует проверку средствами NSS:
 
-1. **Тот же код**: NSS и neqo — это библиотеки, которыми пользуется сам
-   Firefox; QUIC-соединения формируются кодом браузера.
-2. **Та же конфигурация**: TLS-сокеты настраиваются по данным, снятым с
-   `nsNSSIOLayer.cpp` / `nsNSSComponent.cpp` / `StaticPrefList.yaml`
-   Gecko — наборы шифров, группы (включая X25519MLKEM768), GREASE,
-   пермутация расширений, сигнатурные схемы, сжатие сертификатов.
-   Подробности: [docs/PROFILE.md](docs/PROFILE.md).
-3. **Пиннинг версий**: `neqo 0.34.0`, `nss-rs 0.16.3`, `NSS 3.134` —
-   см. [docs/BUILDING.md](docs/BUILDING.md).
+- при событии `AuthenticationNeeded` берём DER-цепочку (`SSL_PeerCertificateChainDER`);
+- `CERT_VerifyCertName` (SAN/CN) → `CERT_VerifyCertNow` (PKIX: цепочка,
+  подписи, сроки, key usage; libpkix);
+- результат → `AuthenticationStatus` → neqo продолжает рукопожатие.
 
-## Структура
+**Корни доверия.** NSS инициализируется через `NSS_NoDB_Init` (как в neqo),
+который не загружает корни, поэтому крейт дополнительно загружает trust-модуль
+`libnssckbi.so` через `SECMOD_LoadUserModule` (`NSS=TrustModule`). Что это даёт:
 
-```
-ffi/bangboo_net.h   — заголовок C ABI (для JNA и C)
-src/
-  ffi.rs             — extern "C" слой (изолирует ABI от ядра)
-  profile.rs         — TLS-профиль Firefox (все константы с источниками)
-  tls.rs             — TLS-сокеты NSPR/NSS
-  http1.rs           — минимальный HTTP/1.1 (нужен для WSS)
-  ws.rs, sha1.rs     — RFC 6455 клиент
-  quic.rs            — HTTP/3 клиент (neqo) с синхронным драйвером
-  init.rs, verify.rs — NSS init, корни, верификация цепочек
-  error.rs           — коды ошибок C ABI
-  limits.rs          — лимиты размеров сообщений (анти-DoS)
-scripts/             — сборка под все целевые платформы
-docs/                — документация (RU)
-```
+- если `libnssckbi.so` — обычный модуль Mozilla, используются встроенные
+  корни Mozilla (как в Firefox);
+- если он заменён на `p11-kit-trust.so` (стандартный setup Debian/Fedora:
+  `/usr/lib/.../libnssckbi.so` → p11-kit) — используются **корни ОС**
+  (`/etc/ssl/certs`), как у системного curl;
+- путь к модулю можно переопределить переменной окружения
+  `BANGBOO_NET_TRUST_MODULE=/путь/к/модулю.so`.
 
-## Быстрый старт (C)
-
-```c
-#include "bangboo_net.h"
-
-bn_init(NULL, 0);                       // корни из ОС; на Android — PEM
-
-BnConnectOptions opts = {0};
-opts.host = "example.org";
-opts.port = 443;
-opts.timeout_ms = 15000;
-opts.profile = 0;                       // 0 = firefox-desktop
-
-/* 1) сырой TLS (байтовый поток) */
-BnTls *tls = bn_tls_connect(&opts);
-bn_tls_write(tls, req, req_len, 5000);
-int n = bn_tls_read(tls, buf, sizeof(buf), 5000);
-bn_tls_close(&tls);                     /* tls = NULL */
-
-/* 2) HTTP/3 */
-BnH3 *h3 = bn_h3_connect(&opts);
-BnH3Request *r = bn_h3_fetch(h3, "GET", "/", NULL, 0, NULL, 0, 15000);
-int status = bn_h3_req_status(r);       /* ждём != -1 через poll статуса */
-int body = bn_h3_req_read(r, buf, sizeof(buf), 5000);
-bn_h3_req_free(&r); bn_h3_close(&h3);   /* запрос можно освободить и после close */
-
-/* 3) WSS */
-BnWs *ws = bn_ws_connect(&opts, "/ws", NULL, 0);
-bn_ws_send(ws, 1 /*text*/, "hello", 5, 5000);
-int len = bn_ws_recv(ws, &opcode, buf, sizeof(buf), 5000, NULL);
-bn_ws_close(&ws, 1000, "bye", 5000);    /* ws = NULL */
-```
-
-Список функций, коды ошибок, ECH, 0-RTT-токены и использование из
-Kotlin/JNA: [docs/USAGE.md](docs/USAGE.md).
+`AcceptAll` пропускает проверку целиком (аналог `curl -k`, только для тестов).
 
 ## Сборка
 
-Требуется закреплённый набор версий (скрипты делают всё сами):
+Требуется NSS ≥ 3.134 (минимум для nss-rs 0.16). Системного NSS на старых
+дистрибутивах не хватает — соберите NSS из исходников (скрипт
+`scripts/build-nss.sh` делает то же самое):
 
 ```bash
-scripts/fetch_nss.sh          # NSS 3.134 + NSPR 4.41, проверка sha256
-scripts/build_linux.sh x86_64 # и/или: i686, aarch64
-scripts/build_android.sh arm64 # и/или: arm32
+# NSS 3.134 с libpkix и ckbi (обязательно для верификации!)
+tar xzf nss-3.134-with-nspr-4.41.tar.gz
+cd nss-3.134/nss
+bash ./build.sh -Ddisable_tests=1 -Ddisable_dbm=1 -Ddisable_fips=1 --opt --static -j 8
+# нужен gyp: pip install gyp-next  (и export GYP=$(which gyp))
+
+export NSS_DIR=$PWD/../nss    # .../nss-3.134/nss
+export NSS_PREBUILT=1
+cargo build --release
 ```
 
-Полное описание (зависимости, NDK, Windows, кросс-компиляция):
-[docs/BUILDING.md](docs/BUILDING.md).
+`nss-rs` при `NSS_PREBUILT=1` линкуется с `../dist/Release/lib` (динамические
+библиотеки). Для запуска приложений:
 
-## Документация
+```bash
+export LD_LIBRARY_PATH=$NSS_DIR/../dist/Release/lib:$LD_LIBRARY_PATH
+# опционально — корни ОС вместо корней Mozilla:
+export LD_LIBRARY_PATH=/путь/к/каталогу-с-p11-kit-симлинком:$LD_LIBRARY_PATH
+```
 
-* [docs/BUILDING.md](docs/BUILDING.md) — сборка, целевые платформы, закрепление версий
-* [docs/PROFILE.md](docs/PROFILE.md) — TLS-профиль Firefox: параметры и источники
-* [docs/PITFALLS.md](docs/PITFALLS.md) — ловушки NSS/neqo (обязательно к прочтению)
-* [docs/USAGE.md](docs/USAGE.md) — C ABI, Kotlin/JNA, сценарии
-* [docs/SECURITY.md](docs/SECURITY.md) — устойчивость ABI: паники, потоки,
-  владение, лимиты, dlclose
+## Kotlin-биндинги
 
-## Статус v1
+```bash
+cargo run --bin uniffi-bindgen -- generate --library target/release/libbangboo_net.so \
+    --language kotlin --out-dir bindings/kotlin
+kotlinc bindings/kotlin/uniffi/bangboo_net/bangboo_net.kt -d out.jar   # проверка компиляции
+```
 
-* TLS 1.2/1.3 (профили desktop/android), HTTP/1.1 (keep-alive:
-  несколько запросов по одному соединению), HTTP/3, WSS — готово.
-* Поведение подключения — как у Firefox: false start, TLS-resumption
-  (клиентский кеш NSS, в рамках процесса), Happy Eyeballs для TCP,
-  повтор при version-intolerance с downgrade-check. Для QUIC-пути
-  берётся первый адрес DNS.
-* Устойчивый C ABI: паники перехвачены (catch_unwind, -14), дескрипторы
-  потокобезопасны, close/free обнуляют указатель, лимиты размеров
-  (`bn_set_limits`, -15), `bn_shutdown` чистит NSS для dlclose —
-  см. [docs/SECURITY.md](docs/SECURITY.md).
-* ECH (реальный + GREASE) — передаётся аргументами методов; Kotlin-слой
-  приложения сам получает ECHConfigList из DNS и подставляет.
-* Не входит в v1: HTTP/2, OCSP-checking (stapling запрашивается как в
-  Firefox, но статус не проверяется).
+Пример использования (JVM):
 
-## Проверено (Linux x86_64, машина сборки)
+```kotlin
+import uniffi.bangboo_net.*
 
-Сквозной тест `tests/smoke.c` (компилируется с `ffi/bangboo_net.h`, линкуется
-с собранной `libbangboo_net.so`):
+fun main() {
+    val client = H3Client(ClientConfig(
+        verification = CertificateVerification.SYSTEM,
+        connectTimeoutMs = 15000u, requestTimeoutMs = 30000u, maxResponseBytes = 16777216u
+    ))
+    val resp = client.fetch("GET", "https://quic.nginx.org/", listOf(), byteArrayOf())
+    println("${resp.status}: ${resp.body.size} bytes via QUIC v${resp.quicVersion}")
+}
+```
 
-| Проверка | Результат |
-|---|---|
-| `cargo test` | 2 passed (SHA-1 векторы, RFC 6455 accept) |
-| TLS + HTTP/1.1 GET example.com | **200**, тело прочитано (в т.ч. chunked) |
-| HTTP/3 GET example.com (QUIC handshake + верификация цепочки) | **200**, 321 байт |
-| HTTP/3 с токеном возобновления (`tests/h3_resume.c`) | два соединения подряд, **200/200** |
-| TLS-resumption (`tests/resume.rs`: два соединения, один адрес) | второе возобновлено (кеш NSS) |
-| WSS (text/binary/ping/close, echo) | **эхо text+binary**, кадр close с кодом 1000 |
-| ECH (конфиг из DoH, crypto.cloudflare.com) | handshake с ECH — успешен |
-| Устойчивость ABI (`tests/misuse.c`: NULL-аргументы, двойной close, малые буферы, use-after-close, лимиты, shutdown/re-init) | **OK** (-2/-13/-9/-15/-3 как задумано) |
-| Запуск без LD_LIBRARY_PATH | rpath=$ORIGIN на всех .so, NSS 3.134 в комплекте |
+## Тесты
+
+- `cargo test` — модульные тесты (разбор URL и т.п.);
+- `scripts/e2e-local.sh` — e2e против локального `neqo-server`
+  (AcceptAll — успех; System — ожидаемая ошибка `Tls` на self-signed);
+  также тест `fetch_public_host` против реального хоста с корнями ОС.
+
+## Структура
+
+- `src/lib.rs` — UniFFI-типы (Records/Enum/Error), разбор URL, DNS;
+- `src/client.rs` — `H3Client`: event-loop neqo поверх `std::net::UdpSocket`;
+- `src/cert_verify.rs` — FFI NSS: `CERT_VerifyCertNow`/`CERT_VerifyCertName`;
+- `src/trust_init.rs` — FFI NSS: `SECMOD_LoadUserModule` (корни доверия);
+- `examples/Main.kt` — пример на Kotlin (JVM + JNA);
+- `tests/e2e_local.rs` — e2e против локального `neqo-server`;
+- `scripts/` — сборка NSS 3.134 и запуск e2e;
+- `bindings/kotlin/` — сгенерированные Kotlin-биндинги (uniffi-bindgen).
+
+## Ограничения
+
+- Один запрос = одно соединение (нет keep-alive/пула) — блокирующий API.
+- Тело запроса отправляется синхронно; при большом теле возможны паузы.
+- QUIC-версия: v1 (алгоритм по умолчанию `ConnectionParameters::default()`).
+- CONNECT/WebTransport не поддерживаются.
+
+## Лицензия
+
+MIT OR Apache-2.0. Обёртывает neqo и nss-rs (Mozilla, те же лицензии);
+NSS распространяется по MPL-2.0.

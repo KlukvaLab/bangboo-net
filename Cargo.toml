@@ -1,0 +1,35 @@
+[package]
+name = "bangboo-net"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Bangboo N.E.T. — Firefox network stack (neqo: QUIC + HTTP/3, NSS: TLS) behind UniFFI bindings"
+license = "MIT OR Apache-2.0"
+keywords = ["quic", "http3", "neqo", "nss", "uniffi"]
+categories = ["network-programming"]
+
+[lib]
+crate-type = ["lib", "cdylib"]
+name = "bangboo_net"
+
+[dependencies]
+# neqo: QUIC/HTTP-3 стек Firefox (main-ветка, 0.37)
+neqo-http3 = { tag = "v0.37.0", git = "https://github.com/mozilla/neqo" }
+neqo-transport = { tag = "v0.37.0", git = "https://github.com/mozilla/neqo" }
+neqo-common = { tag = "v0.37.0", git = "https://github.com/mozilla/neqo" }
+# NSS: TLS/крипто стек Firefox (nss-rs, git-only)
+nss = { version = "0.16.4", package = "nss-rs", git = "https://github.com/mozilla/nss-rs" }
+http = "1"
+log = "0.4"
+thiserror = "2"
+uniffi = { version = "0.33", features = ["cli", "bindgen"] }
+
+[dev-dependencies]
+rstest = "0.25"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[profile.release]
+lto = "thin"
