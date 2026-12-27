@@ -23,13 +23,13 @@
 //! use bangboo_net::{CertificateVerification, ClientConfig, H3Client};
 //!
 //! # fn main() -> Result<(), bangboo_net::H3Error> {
-//! let client = H3Client::new(ClientConfig {
+//! let client = H3Client::new(Some(ClientConfig {
 //!     verification: CertificateVerification::System,
 //!     ..Default::default()
-//! })?;
+//! }))?;
 //! let resp = client.fetch(
-//!     "GET",
-//!     "https://quic.nginx.org/",
+//!     "GET".into(),
+//!     "https://quic.nginx.org/".into(),
 //!     vec![],
 //!     vec![], // тело запроса
 //! )?;

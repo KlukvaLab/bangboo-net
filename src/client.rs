@@ -480,7 +480,7 @@ fn wait_input(
                 if peer != remote {
                     continue; // чужой отправитель — игнор
                 }
-                let dgram = Datagram::new(local, remote, Tos::default(), &buf[..n]);
+                let dgram = Datagram::new(remote, local, Tos::default(), &buf[..n]);
                 client.process_input(dgram, Instant::now());
                 return Ok(()); // обработка событий — в главном цикле
             }
