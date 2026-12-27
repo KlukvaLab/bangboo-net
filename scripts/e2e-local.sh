@@ -7,7 +7,7 @@
 #
 # Требует собранный NSS (scripts/build-nss.sh). Рабочий каталог по умолчанию:
 # ~/.cache/bangboo-net (переопределяется BANGBOO_NET_WORK).
-set -e
+set -euo pipefail
 
 WORK="${BANGBOO_NET_WORK:-$HOME/.cache/bangboo-net}"
 NSS_DIST="$WORK/nss-3.134/dist/Release/lib"

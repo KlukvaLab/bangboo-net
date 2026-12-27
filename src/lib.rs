@@ -198,7 +198,7 @@ pub(crate) fn parse_url(url: &str) -> Result<ParsedUrl, H3Error> {
     let scheme = uri.scheme_str().ok_or_else(|| H3Error::InvalidUrl {
         reason: "missing scheme".into(),
     })?;
-    if scheme != "https" {
+    if !scheme.eq_ignore_ascii_case("https") {
         return Err(H3Error::InvalidUrl {
             reason: format!("scheme `{scheme}` not supported, only https (HTTP/3 runs over TLS)"),
         });
@@ -213,8 +213,14 @@ pub(crate) fn parse_url(url: &str) -> Result<ParsedUrl, H3Error> {
             let s = pq.as_str();
             if s.is_empty() {
                 "/".to_owned()
-            } else {
+            } else if s.starts_with('/') {
                 s.to_owned()
+            } else if s.starts_with('?') {
+                format!("/{s}")
+            } else {
+                return Err(H3Error::InvalidUrl {
+                    reason: "request target must be an absolute path".into(),
+                });
             }
         }
         None => "/".to_owned(),
@@ -253,6 +259,8 @@ mod tests {
             (u.host.as_str(), u.port, u.path.as_str()),
             ("example.com", 8443, "/a/b?x=1")
         );
+        let u = parse_url("https://example.com?x=1").unwrap();
+        assert_eq!(u.path, "/?x=1");
         assert!(parse_url("http://example.com").is_err());
         assert!(parse_url("example.com").is_err());
     }

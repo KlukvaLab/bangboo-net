@@ -30,7 +30,7 @@ fn make_client(verification: CertificateVerification) -> H3Client {
 }
 
 #[test]
-#[ignore = "requires local neqo-server; run via scripts/run_e2e_pc.sh"]
+#[ignore = "requires local neqo-server; run via scripts/e2e-local.sh"]
 fn fetch_accept_all_works() {
     let client = make_client(CertificateVerification::AcceptAll);
     let resp = client
@@ -51,7 +51,7 @@ fn fetch_accept_all_works() {
 }
 
 #[test]
-#[ignore = "requires local neqo-server; run via scripts/run_e2e_pc.sh"]
+#[ignore = "requires local neqo-server; run via scripts/e2e-local.sh"]
 fn fetch_system_verification_rejects_selfsigned() {
     let client = make_client(CertificateVerification::System);
     let err = client

@@ -94,6 +94,8 @@ struct RequestState {
     status: Option<u16>,
     headers: Vec<HttpHeader>,
     body: Vec<u8>,
+    request_body_offset: usize,
+    request_send_closed: bool,
     got_fin: bool,
 }
 
@@ -106,11 +108,17 @@ fn fetch_once(
     req_body: &[u8],
 ) -> Result<HttpResponse, H3Error> {
     let start = Instant::now();
-    let connect_deadline = start + (Duration::from_millis(u64::from(config.connect_timeout_ms)));
-    let request_deadline = start + (Duration::from_millis(u64::from(config.request_timeout_ms)));
+    let request_deadline = start + Duration::from_millis(u64::from(config.request_timeout_ms));
 
     // --- DNS + UDP ---
+    // ToSocketAddrs is synchronous: the request deadline can only be checked
+    // again after the resolver returns.
     let remote = resolve(&url.host, url.port)?;
+    if Instant::now() >= request_deadline {
+        return Err(H3Error::Timeout {
+            ms: u64::from(config.request_timeout_ms),
+        });
+    }
     let any_local: SocketAddr = if remote.is_ipv4() {
         SocketAddr::from(([0, 0, 0, 0], 0))
     } else {
@@ -141,6 +149,8 @@ fn fetch_once(
         .max_blocked_streams(0)
         .connection_parameters(conn_params);
     let mut client = Http3Client::new_with_conn(conn, h3_params);
+    let connect_deadline =
+        Instant::now() + Duration::from_millis(u64::from(config.connect_timeout_ms));
 
     let mut phase = Phase::Handshake;
     let mut st = RequestState {
@@ -148,6 +158,8 @@ fn fetch_once(
         status: None,
         headers: Vec::new(),
         body: Vec::new(),
+        request_body_offset: 0,
+        request_send_closed: false,
         got_fin: false,
     };
 
@@ -157,6 +169,11 @@ fn fetch_once(
         if now >= request_deadline {
             return Err(H3Error::Timeout {
                 ms: u64::from(config.request_timeout_ms),
+            });
+        }
+        if phase == Phase::Handshake && now >= connect_deadline {
+            return Err(H3Error::Connect {
+                reason: "handshake timeout".into(),
             });
         }
 
@@ -181,35 +198,63 @@ fn fetch_once(
                 }
                 Http3ClientEvent::StateChange(_) => {}
                 Http3ClientEvent::HeaderReady {
-                    headers, interim, ..
+                    stream_id,
+                    headers,
+                    interim,
+                    fin,
                 } => {
-                    if !interim {
-                        st.status = status_from_headers(&headers);
+                    if Some(stream_id) == st.stream_id && !interim {
+                        st.status = status_from_headers(&headers)
+                            .filter(|status| (200..=599).contains(status));
+                        if st.status.is_none() {
+                            return Err(H3Error::Protocol {
+                                code: 0,
+                                reason: "final response is missing a valid :status header".into(),
+                            });
+                        }
                         st.headers = to_http_headers(&headers);
+                        if fin {
+                            st.got_fin = true;
+                        }
                     }
                 }
                 Http3ClientEvent::DataReadable { stream_id } => {
-                    read_body_chunk(&mut client, &mut st, stream_id, config)?;
+                    if Some(stream_id) == st.stream_id {
+                        read_body_chunk(&mut client, &mut st, stream_id, config)?;
+                    }
                 }
-                Http3ClientEvent::Reset { error, local, .. } => {
-                    return Err(H3Error::Protocol {
-                        code: error,
-                        reason: if local {
-                            "stream reset (local)".into()
-                        } else {
-                            "stream reset by peer".into()
-                        },
-                    });
+                Http3ClientEvent::DataWritable { stream_id } => {
+                    if Some(stream_id) == st.stream_id {
+                        send_request_body(&mut client, &mut st, req_body)?;
+                    }
                 }
-                Http3ClientEvent::StopSending { error, .. } => {
-                    return Err(H3Error::Protocol {
-                        code: error,
-                        reason: "STOP_SENDING from peer".into(),
-                    });
+                Http3ClientEvent::Reset {
+                    stream_id,
+                    error,
+                    local,
+                } => {
+                    if Some(stream_id) == st.stream_id {
+                        return Err(H3Error::Protocol {
+                            code: error,
+                            reason: if local {
+                                "stream reset (local)".into()
+                            } else {
+                                "stream reset by peer".into()
+                            },
+                        });
+                    }
+                }
+                Http3ClientEvent::StopSending { stream_id, error } => {
+                    if Some(stream_id) == st.stream_id {
+                        return Err(H3Error::Protocol {
+                            code: error,
+                            reason: "STOP_SENDING from peer".into(),
+                        });
+                    }
                 }
                 Http3ClientEvent::RequestsCreatable => {
                     if phase == Phase::Connected {
-                        send_fetch(&mut client, &mut st, method, url, req_headers, req_body)?;
+                        send_fetch(&mut client, &mut st, method, url, req_headers)?;
                     }
                 }
                 Http3ClientEvent::ZeroRttRejected
@@ -222,7 +267,10 @@ fn fetch_once(
 
         // --- 2. Отправка fetch, если соединение готово, но ещё не отправили ---
         if phase == Phase::Connected && st.stream_id.is_none() {
-            send_fetch(&mut client, &mut st, method, url, req_headers, req_body)?;
+            send_fetch(&mut client, &mut st, method, url, req_headers)?;
+        }
+        if !st.request_send_closed {
+            send_request_body(&mut client, &mut st, req_body)?;
         }
 
         // --- 3. Вывод: слать датаграммы, пока клиент их выдаёт ---
@@ -250,20 +298,23 @@ fn fetch_once(
 
         // --- 4. Ожидание ввода (readable или таймер) ---
         if let Some(d) = wait_timer {
-            wait_input(&socket, &mut client, local, remote, d, request_deadline)?;
+            let hard_deadline = if phase == Phase::Handshake {
+                connect_deadline.min(request_deadline)
+            } else {
+                request_deadline
+            };
+            wait_input(&socket, &mut client, local, remote, d, hard_deadline)?;
         }
-        // Если таймера нет (Output::None) и fin не получен — цикл поймает это выше.
-
-        // --- 5. Таймаут рукопожатия ---
-        if phase == Phase::Handshake && Instant::now() >= connect_deadline {
-            return Err(H3Error::Connect {
-                reason: "handshake timeout".into(),
-            });
-        }
+        // The next loop iteration checks the relevant deadline before doing
+        // more work, including when wait_input returned at a deadline.
     }
 
+    let status = st.status.ok_or_else(|| H3Error::Protocol {
+        code: 0,
+        reason: "response completed without final response headers".into(),
+    })?;
     let response = HttpResponse {
-        status: st.status.unwrap_or(0),
+        status,
         headers: st.headers,
         body: st.body,
         quic_version,
@@ -296,14 +347,13 @@ fn fetch_once(
     Ok(response)
 }
 
-/// Отправить fetch (+ тело запроса).
+/// Create the request stream and enqueue its headers.
 fn send_fetch(
     client: &mut Http3Client,
     st: &mut RequestState,
     method: &str,
     url: &ParsedUrl,
     req_headers: &[HttpHeader],
-    req_body: &[u8],
 ) -> Result<(), H3Error> {
     let target = ("https", url.host.as_str(), url.path.as_str());
     let headers: Vec<Header> = std::iter::once(Header::new("user-agent", "bangboo-net/0.1"))
@@ -323,23 +373,44 @@ fn send_fetch(
         )
         .map_err(h3_err)?;
     st.stream_id = Some(sid);
+    Ok(())
+}
 
-    if !req_body.is_empty() {
-        let mut off = 0;
-        while off < req_body.len() {
-            let n = client
-                .send_data(sid, &req_body[off..], Instant::now())
-                .map_err(h3_err)?;
-            if n == 0 {
-                // Поток забит — разбудим позже; для простоты ждём таймером.
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            off += n;
-        }
+/// Send as much of the request body as neqo currently permits.
+///
+/// A zero-byte write means that QUIC flow control currently blocks the stream.
+/// In that case the event loop must continue processing input/output; neqo will
+/// emit DataWritable when the stream can accept more data.
+fn send_request_body(
+    client: &mut Http3Client,
+    st: &mut RequestState,
+    req_body: &[u8],
+) -> Result<(), H3Error> {
+    if st.request_send_closed {
+        return Ok(());
     }
+    let Some(stream_id) = st.stream_id else {
+        return Ok(());
+    };
+
+    while st.request_body_offset < req_body.len() {
+        let sent = client
+            .send_data(
+                stream_id,
+                &req_body[st.request_body_offset..],
+                Instant::now(),
+            )
+            .map_err(h3_err)?;
+        if sent == 0 {
+            return Ok(());
+        }
+        st.request_body_offset += sent;
+    }
+
     client
-        .stream_close_send(sid, Instant::now())
+        .stream_close_send(stream_id, Instant::now())
         .map_err(h3_err)?;
+    st.request_send_closed = true;
     Ok(())
 }
 
