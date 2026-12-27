@@ -37,7 +37,7 @@ sleep 2
 # --- 3) Тесты крейта ---
 cd "$CRATE"
 echo "[$(date +%T)] == e2e local tests (AcceptAll + System-reject) =="
-BANGBOO_TEST_SERVER_PORT=$PORT cargo test --release --test e2e_local -- --ignored --nocapture 2>&1 | tail -25
+BANGBOO_TEST_SERVER_PORT=$PORT cargo test --release --test e2e_local -- --ignored --nocapture --skip fetch_public_host 2>&1 | tail -25
 
 # --- 4) Публичный хост: System с корнями ОС (p11-kit) ---
 echo "[$(date +%T)] == public host test: System + OS roots (p11-kit) =="

@@ -269,10 +269,6 @@ fn fetch_once(
         if phase == Phase::Connected && st.stream_id.is_none() {
             send_fetch(&mut client, &mut st, method, url, req_headers)?;
         }
-        if !st.request_send_closed {
-            send_request_body(&mut client, &mut st, req_body)?;
-        }
-
         // --- 3. Вывод: слать датаграммы, пока клиент их выдаёт ---
         let mut wait_timer = None;
         loop {
@@ -571,7 +567,6 @@ fn closed_err(reason: &neqo_transport::CloseReason) -> H3Error {
         },
     }
 }
-
 
 #[cfg(test)]
 mod tests {

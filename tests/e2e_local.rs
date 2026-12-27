@@ -52,6 +52,24 @@ fn fetch_accept_all_works() {
 
 #[test]
 #[ignore = "requires local neqo-server; run via scripts/e2e-local.sh"]
+fn post_upload_larger_than_initial_flow_control_window() {
+    const BODY_LEN: usize = 2 * 1024 * 1024 + 17;
+    let client = make_client(CertificateVerification::AcceptAll);
+    let body = vec![0x5a; BODY_LEN];
+    let resp = client
+        .fetch(
+            "POST".into(),
+            format!("https://127.0.0.1:{}/", server_port()),
+            vec![],
+            body,
+        )
+        .expect("large POST upload must complete");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, BODY_LEN.to_string().into_bytes());
+}
+
+#[test]
+#[ignore = "requires local neqo-server; run via scripts/e2e-local.sh"]
 fn fetch_system_verification_rejects_selfsigned() {
     let client = make_client(CertificateVerification::System);
     let err = client
