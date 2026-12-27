@@ -357,11 +357,7 @@ fn send_fetch(
 ) -> Result<(), H3Error> {
     let target = ("https", url.host.as_str(), url.path.as_str());
     let headers: Vec<Header> = std::iter::once(Header::new("user-agent", "bangboo-net/0.1"))
-        .chain(
-            req_headers
-                .iter()
-                .map(|h| Header::new(h.name.clone(), h.value.clone())),
-        )
+        .chain(to_neqo_headers(req_headers))
         .collect();
     let sid = client
         .fetch(
@@ -374,6 +370,17 @@ fn send_fetch(
         .map_err(h3_err)?;
     st.stream_id = Some(sid);
     Ok(())
+}
+
+/// Convert public request headers to neqo headers.
+///
+/// HTTP/3 requires lowercase field names. Normalize here because
+/// neqo_common::Header::new intentionally preserves the supplied name.
+fn to_neqo_headers(headers: &[HttpHeader]) -> Vec<Header> {
+    headers
+        .iter()
+        .map(|header| Header::new(header.name.to_ascii_lowercase(), header.value.clone()))
+        .collect()
 }
 
 /// Send as much of the request body as neqo currently permits.
@@ -562,5 +569,22 @@ fn closed_err(reason: &neqo_transport::CloseReason) -> H3Error {
             code: *code,
             reason: "connection closed by peer with application error".into(),
         },
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::{to_neqo_headers, HttpHeader};
+
+    #[test]
+    fn request_header_names_are_lowercase() {
+        let headers = vec![HttpHeader {
+            name: "Content-Type".into(),
+            value: b"application/json".to_vec(),
+        }];
+        let converted = to_neqo_headers(&headers);
+        assert_eq!(converted[0].name(), "content-type");
+        assert_eq!(converted[0].value(), b"application/json");
     }
 }
