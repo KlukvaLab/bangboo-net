@@ -9,7 +9,7 @@
 #                                         на p11-kit-trust.so (корни ОС).
 #
 # Каталог по умолчанию: ~/.cache/bangboo-net (переопределяется BANGBOO_NSS_WORK).
-set -e
+set -euo pipefail
 
 WORK="${BANGBOO_NSS_WORK:-$HOME/.cache/bangboo-net}"
 mkdir -p "$WORK"

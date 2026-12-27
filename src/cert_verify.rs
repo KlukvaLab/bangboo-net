@@ -106,11 +106,7 @@ impl Drop for CertGuard {
     }
 }
 
-/// Верифицировать цепочку DER (leaf первым) для хоста `hostname`.
-///
-/// Порядок: hostname-check → `CERT_VerifyCertNow` (цепочка, подписи, сроки,
-/// key usage; корни — из загруженного trust-модуля). Промежуточные
-/// сертификаты NSS строит в цепочку сам (AIA/кэш temp certs).
+/// Verify the peer certificate chain (leaf certificate first) for hostname.
 pub(crate) fn verify_chain(der_chain: &[Vec<u8>], hostname: &str) -> VerifyOutcome {
     if der_chain.is_empty() {
         return VerifyOutcome::Fail(
@@ -121,28 +117,46 @@ pub(crate) fn verify_chain(der_chain: &[Vec<u8>], hostname: &str) -> VerifyOutco
     }
 
     unsafe {
-        // 1) Импорт leaf.
-        let Some(leaf) = import_cert(&der_chain[0]) else {
-            return VerifyOutcome::Fail(
-                AuthenticationStatus::Unknown,
-                ffi::PORT_GetError(),
-                "CERT_NewTempCertificate(leaf) failed".to_owned(),
-            );
-        };
-        let _leaf_guard = CertGuard(leaf);
+        // Import all certificates supplied by the peer into NSS's temporary DB.
+        // Keep the guards alive until path validation has completed.
+        let mut imported = Vec::with_capacity(der_chain.len());
+        for (index, der) in der_chain.iter().enumerate() {
+            let Some(cert) = import_cert(der) else {
+                let code = ffi::PORT_GetError();
+                return VerifyOutcome::Fail(
+                    AuthenticationStatus::Unknown,
+                    code,
+                    format!(
+                        "CERT_NewTempCertificate(chain[{index}]) failed: {}",
+                        error_string(code)
+                    ),
+                );
+            };
+            imported.push(CertGuard(cert));
+        }
+        let leaf = imported[0].0;
 
-        // 2) Hostname до верификации цепи (отделимая ошибка).
-        let host_c = CString::new(hostname).expect("hostname contains NUL");
+        // Verify the identity before validating the certificate path.
+        let host_c = match CString::new(hostname) {
+            Ok(host) => host,
+            Err(_) => {
+                return VerifyOutcome::Fail(
+                    AuthenticationStatus::CertSubjectInvalid,
+                    0,
+                    "hostname contains an interior NUL byte".to_owned(),
+                );
+            }
+        };
         if ffi::CERT_VerifyCertName(leaf, host_c.as_ptr()).0 != ffi::SecStatus::SUCCESS {
             let code = ffi::PORT_GetError();
             return VerifyOutcome::Fail(
                 AuthenticationStatus::CertSubjectInvalid,
                 code,
-                format!("hostname mismatch for `{hostname}`"),
+                format!("hostname mismatch for {hostname}"),
             );
         }
 
-        // 3) Верификация цепочки (PKIX, системное время).
+        // Validate signatures, validity periods, usage and trust anchors.
         if ffi::CERT_VerifyCertNow(
             std::ptr::null(),
             leaf,

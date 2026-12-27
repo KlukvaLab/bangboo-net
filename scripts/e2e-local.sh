@@ -7,7 +7,7 @@
 #
 # Требует собранный NSS (scripts/build-nss.sh). Рабочий каталог по умолчанию:
 # ~/.cache/bangboo-net (переопределяется BANGBOO_NET_WORK).
-set -e
+set -euo pipefail
 
 WORK="${BANGBOO_NET_WORK:-$HOME/.cache/bangboo-net}"
 NSS_DIST="$WORK/nss-3.134/dist/Release/lib"
@@ -37,7 +37,7 @@ sleep 2
 # --- 3) Тесты крейта ---
 cd "$CRATE"
 echo "[$(date +%T)] == e2e local tests (AcceptAll + System-reject) =="
-BANGBOO_TEST_SERVER_PORT=$PORT cargo test --release --test e2e_local -- --ignored --nocapture 2>&1 | tail -25
+BANGBOO_TEST_SERVER_PORT=$PORT cargo test --release --test e2e_local -- --ignored --nocapture --skip fetch_public_host 2>&1 | tail -25
 
 # --- 4) Публичный хост: System с корнями ОС (p11-kit) ---
 echo "[$(date +%T)] == public host test: System + OS roots (p11-kit) =="

@@ -93,6 +93,6 @@ fn load_trust_module() -> bool {
             log::warn!("trust module loaded but reports no root certs");
         }
         log::info!("NSS trust module loaded: {library} (roots: {has_roots})");
-        true
+        has_roots
     }
 }
