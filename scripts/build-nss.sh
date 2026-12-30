@@ -47,11 +47,25 @@ for f in "$WORK"/nss-3.134/dist/Release/lib/*.so*; do
   ln -sf "$f" "$OSROOT/"
 done
 rm -f "$OSROOT/libnssckbi.so" "$OSROOT"/libnssckbi.so.*
-P11KIT="/usr/lib/x86_64-linux-gnu/pkcs11/p11-kit-trust.so"
-if [ -f "$P11KIT" ]; then
+# Allow an explicit path, otherwise search common multiarch locations.
+P11KIT="${BANGBOO_P11KIT_MODULE:-}"
+if [ -z "$P11KIT" ]; then
+  for candidate in \
+    /usr/lib/*/pkcs11/p11-kit-trust.so \
+    /lib/*/pkcs11/p11-kit-trust.so \
+    /usr/lib/pkcs11/p11-kit-trust.so \
+    /lib/pkcs11/p11-kit-trust.so; do
+    if [ -e "$candidate" ]; then
+      P11KIT="$candidate"
+      break
+    fi
+  done
+fi
+if [ -n "$P11KIT" ] && [ -e "$P11KIT" ]; then
   ln -sf "$P11KIT" "$OSROOT/libnssckbi.so"
   echo "[$(date +%T)] OS-roots dir: $OSROOT (libnssckbi -> p11-kit-trust.so)"
 else
   echo "[$(date +%T)] p11-kit-trust не найден — OS-roots каталог не настроен (будут корни Mozilla)"
+  echo "Можно задать путь через BANGBOO_P11KIT_MODULE=/path/to/p11-kit-trust.so"
 fi
 echo "NSS_BUILD_OK"

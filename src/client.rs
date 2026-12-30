@@ -130,7 +130,9 @@ fn fetch_once(
     // --- Соединение neqo (ALPN h3; qpack без dynamic table — проще и надёжнее) ---
     let conn_params = ConnectionParameters::default()
         .max_streams(StreamType::BiDi, 4)
-        .idle_timeout(Duration::from_secs(30));
+        .idle_timeout(Duration::from_millis(
+            u64::from(config.request_timeout_ms).max(30_000),
+        ));
     let conn = Connection::new_client(
         url.host.clone(),
         &["h3"],
@@ -351,7 +353,9 @@ fn send_fetch(
     url: &ParsedUrl,
     req_headers: &[HttpHeader],
 ) -> Result<(), H3Error> {
-    let target = ("https", url.host.as_str(), url.path.as_str());
+    // Keep the original authority: HTTP/3 :authority must include an
+    // explicitly supplied non-default port (and IPv6 brackets).
+    let target = ("https", url.authority.as_str(), url.path.as_str());
     let headers: Vec<Header> = std::iter::once(Header::new("user-agent", "bangboo-net/0.1"))
         .chain(to_neqo_headers(req_headers))
         .collect();

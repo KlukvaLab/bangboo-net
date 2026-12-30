@@ -186,6 +186,8 @@ pub(crate) struct ParsedUrl {
     #[allow(dead_code)]
     pub scheme: String,
     pub host: String,
+    /// Original URI authority, including an explicitly supplied port.
+    pub authority: String,
     pub port: u16,
     pub path: String,
 }
@@ -206,7 +208,14 @@ pub(crate) fn parse_url(url: &str) -> Result<ParsedUrl, H3Error> {
     let authority = uri.authority().ok_or_else(|| H3Error::InvalidUrl {
         reason: "missing host".into(),
     })?;
-    let host = authority.host().to_owned();
+    // `Authority::host()` retains brackets around IPv6 literals, while DNS
+    // resolution and TLS SNI need the bare address.
+    let authority_host = authority.host();
+    let host = authority_host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(authority_host)
+        .to_owned();
     let port = authority.port_u16().unwrap_or(443);
     let path = match uri.path_and_query() {
         Some(pq) => {
@@ -228,6 +237,14 @@ pub(crate) fn parse_url(url: &str) -> Result<ParsedUrl, H3Error> {
     Ok(ParsedUrl {
         scheme: scheme.to_owned(),
         host,
+        // Userinfo is not part of HTTP :authority; strip it just as neqo's
+        // `RequestTarget` implementation does for `http::Uri`.
+        authority: authority
+            .as_str()
+            .rsplit('@')
+            .next()
+            .unwrap_or_default()
+            .to_owned(),
         port,
         path,
     })
@@ -261,6 +278,14 @@ mod tests {
         );
         let u = parse_url("https://example.com?x=1").unwrap();
         assert_eq!(u.path, "/?x=1");
+        assert_eq!(u.authority, "example.com");
+        let u = parse_url("https://example.com:8443/a").unwrap();
+        assert_eq!(u.authority, "example.com:8443");
+        let u = parse_url("https://[::1]:8443/a").unwrap();
+        assert_eq!(u.host, "::1");
+        assert_eq!(u.authority, "[::1]:8443");
+        let u = parse_url("https://user:secret@example.com:8443/a").unwrap();
+        assert_eq!(u.authority, "example.com:8443");
         assert!(parse_url("http://example.com").is_err());
         assert!(parse_url("example.com").is_err());
     }
